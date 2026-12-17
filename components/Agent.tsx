@@ -3,7 +3,7 @@
 import Image from "next/image";
 import { cn } from "@/lib/utils";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { vapi } from "@/lib/vapi.sdk";
 
 enum CallStatus {
@@ -30,10 +30,9 @@ interface InterviewConfig {
 interface AgentProps {
   userName?: string;
   userId?: string;
-  type: string;
 }
 
-const Agent = ({ userName, userId, type }: AgentProps) => {
+const Agent = ({ userName, userId }: AgentProps) => {
   const router = useRouter();
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [callStatus, setCallStatus] = useState<CallStatus>(CallStatus.SETUP);
@@ -45,6 +44,63 @@ const Agent = ({ userName, userId, type }: AgentProps) => {
   const [interviewStartTime, setInterviewStartTime] = useState<number | null>(
     null
   );
+  const callDataRef = useRef<{
+    config: InterviewConfig | null;
+    startTime: number | null;
+    messages: SavedMessage[];
+    saved: boolean;
+  }>({ config: null, startTime: null, messages: [], saved: false });
+  const userRef = useRef({ userName, userId });
+  userRef.current = { userName, userId };
+
+  const handleInterviewEnd = useCallback(async () => {
+    const { config, startTime, messages, saved } = callDataRef.current;
+    if (!config || !startTime || saved) return;
+    callDataRef.current.saved = true;
+
+    try {
+      const interviewData = {
+        userId: userRef.current.userId,
+        userName: userRef.current.userName,
+        config,
+        messages,
+        startTime,
+        endTime: Date.now(),
+        duration: Date.now() - startTime,
+      };
+
+      const response = await fetch("/api/interviews/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(interviewData),
+      });
+
+      const result: {
+        interviewId?: string;
+        error?: string;
+        details?: string;
+      } = await response.json();
+      if (result.interviewId) {
+        router.push(`/interviews/${result.interviewId}/report`);
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          result.details || result.error || `Saving failed (HTTP ${response.status})`
+        );
+      }
+
+      if (!result.interviewId) {
+        throw new Error("The save response did not include an interview ID");
+      }
+    } catch (error) {
+      console.error("Failed to save interview:", error);
+      const message =
+        error instanceof Error ? error.message : "Unknown error";
+      setError(`Failed to save interview: ${message}`);
+    }
+  }, [router]);
 
   // Form state for interview configuration
   const [role, setRole] = useState("");
@@ -60,54 +116,76 @@ const Agent = ({ userName, userId, type }: AgentProps) => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       stream.getTracks().forEach((track) => track.stop());
-      // eslint-disable-next-line no-console
       console.log("Microphone permission granted");
       return true;
-    } catch (err: any) {
-      // eslint-disable-next-line no-console
+    } catch (err: unknown) {
       console.error("Microphone permission denied:", err);
-      setError(`Microphone access denied: ${err.message}`);
+      const message =
+        err instanceof Error ? err.message : "Unknown microphone error";
+      setError(`Microphone access denied: ${message}`);
       return false;
     }
   };
 
   useEffect(() => {
     const onCallStart = () => {
-      // eslint-disable-next-line no-console
       console.log("Interview started");
+      const startTime = Date.now();
+      callDataRef.current.startTime = startTime;
+      callDataRef.current.saved = false;
       setCallStatus(CallStatus.ACTIVE);
       setError(null);
-      setInterviewStartTime(Date.now());
+      setInterviewStartTime(startTime);
     };
 
     const onCallEnd = () => {
-      // eslint-disable-next-line no-console
       console.log("Interview ended");
       setCallStatus(CallStatus.FINISHED);
-      handleInterviewEnd();
+      void handleInterviewEnd();
     };
 
-    const onMessage = (message: any) => {
-      // eslint-disable-next-line no-console
-      console.log("Message received:", message);
-      if (message.type === "transcript" && message.transcriptType === "final") {
+    const onMessage = (message: unknown) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        "type" in message &&
+        message.type === "transcript" &&
+        "transcriptType" in message &&
+        message.transcriptType === "final" &&
+        "role" in message &&
+        (message.role === "user" || message.role === "assistant") &&
+        "transcript" in message &&
+        typeof message.transcript === "string"
+      ) {
         const newMessage: SavedMessage = {
-          role: message.role as "user" | "system" | "assistant",
+          role: message.role,
           content: message.transcript,
           timestamp: Date.now(),
         };
-        setMessages((prev) => [...prev, newMessage]);
+        const messages = [...callDataRef.current.messages, newMessage];
+        callDataRef.current.messages = messages;
+        setMessages(messages);
       }
     };
 
     const onSpeechStart = () => setIsSpeaking(true);
     const onSpeechEnd = () => setIsSpeaking(false);
 
-    const onError = (error: Error) => {
-      // eslint-disable-next-line no-console
+    const onError = (error: unknown) => {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "object" &&
+            error !== null &&
+            "message" in error &&
+            typeof error.message === "string"
+          ? error.message
+          : "Unknown error";
       console.error("VAPI Error Details:", error);
-      setError(`Interview error: ${error.message || "Unknown error"}`);
+      setError(`Interview error: ${message}`);
       setCallStatus(CallStatus.SETUP);
+      setShowConfig(true);
+      callDataRef.current.startTime = null;
     };
 
     vapi.on("call-start", onCallStart);
@@ -125,43 +203,16 @@ const Agent = ({ userName, userId, type }: AgentProps) => {
       vapi.off("speech-end", onSpeechEnd);
       vapi.off("error", onError);
     };
-  }, []);
-
-  const handleInterviewEnd = async () => {
-    if (!interviewConfig || !interviewStartTime) return;
-
-    try {
-      const interviewData = {
-        userId,
-        userName,
-        config: interviewConfig,
-        messages,
-        startTime: interviewStartTime,
-        endTime: Date.now(),
-        duration: Date.now() - interviewStartTime,
-      };
-
-      // Save interview and generate report
-      const response = await fetch("/api/interviews/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(interviewData),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        // Redirect to interview report
-        router.push(`/interviews/${result.interviewId}/report`);
-      }
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error("Failed to save interview:", error);
-    }
-  };
+  }, [handleInterviewEnd]);
 
   const handleStartInterview = async () => {
     try {
       setError(null);
+
+      if (!process.env.NEXT_PUBLIC_VAPI_WEB_TOKEN?.trim()) {
+        setError("Vapi is not configured. Add NEXT_PUBLIC_VAPI_WEB_TOKEN to .env.local and restart the app.");
+        return;
+      }
 
       // Validate configuration
       if (!role.trim()) {
@@ -181,6 +232,13 @@ const Agent = ({ userName, userId, type }: AgentProps) => {
         duration,
       };
 
+      callDataRef.current = {
+        config,
+        startTime: null,
+        messages: [],
+        saved: false,
+      };
+      setMessages([]);
       setInterviewConfig(config);
       setShowConfig(false);
       setCallStatus(CallStatus.CONNECTING);
@@ -230,25 +288,34 @@ Start with a warm, professional greeting and set expectations for the interview.
 
       // Start VAPI interview
       await vapi.start({
+        name: `${config.role} ${config.type} Interviewer`,
         model: {
           provider: "openai",
-          model: "gpt-4",
+          model: "gpt-4o-mini",
+          temperature: 0.4,
+          maxTokens: 350,
           messages: [{ role: "system", content: systemPrompt }],
         },
         voice: {
           provider: "openai",
           voiceId: "alloy",
         },
-        firstMessage: `Hello ${userName}! I'm Sarah, and I'll be conducting your interview today for the ${role} position. I'm excited to learn more about your background and experience. This will be a ${duration}-minute ${interviewType} interview, and I encourage you to ask questions along the way. Are you ready to begin?`,
+        firstMessage: `Hello ${
+          userName?.trim() || "there"
+        }! I'm Sarah, and I'll be conducting your interview for the ${
+          config.role
+        } position. This is a ${duration}-minute ${interviewType} interview. Are you ready to begin?`,
+        maxDurationSeconds: duration * 60,
       });
 
-      // eslint-disable-next-line no-console
       console.log("Interview started with config:", config);
-    } catch (error: any) {
-      // eslint-disable-next-line no-console
+    } catch (error: unknown) {
       console.error("Failed to start interview:", error);
-      setError(`Failed to start interview: ${error.message}`);
+      const message =
+        error instanceof Error ? error.message : "Unknown error";
+      setError(`Failed to start interview: ${message}`);
       setCallStatus(CallStatus.SETUP);
+      setShowConfig(true);
     }
   };
 
@@ -256,8 +323,7 @@ Start with a warm, professional greeting and set expectations for the interview.
     try {
       vapi.stop();
       setCallStatus(CallStatus.FINISHED);
-    } catch (error: any) {
-      // eslint-disable-next-line no-console
+    } catch (error: unknown) {
       console.error("Error ending interview:", error);
     }
   };
@@ -360,11 +426,8 @@ Start with a warm, professional greeting and set expectations for the interview.
         <button
           onClick={handleStartInterview}
           className="w-full bg-blue-600 text-white py-3 px-6 rounded-lg hover:bg-blue-700 transition-colors font-medium"
-          disabled={callStatus === CallStatus.CONNECTING}
         >
-          {callStatus === CallStatus.CONNECTING
-            ? "Starting Interview..."
-            : "Start Interview"}
+          Start Interview
         </button>
       </div>
     );

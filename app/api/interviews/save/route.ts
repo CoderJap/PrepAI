@@ -2,62 +2,102 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/firebase/admin";
 import { generateInterviewReport } from "@/lib/report-generator";
+import { z } from "zod";
+
+const interviewDataSchema = z.object({
+  userId: z.string().min(1),
+  userName: z.string().optional(),
+  config: z.object({
+    role: z.string().min(1),
+    type: z.enum(["technical", "behavioral", "mixed"]),
+    level: z.enum(["entry", "mid", "senior"]),
+    techStack: z.array(z.string()).default([]),
+    duration: z.number().positive(),
+  }),
+  messages: z
+    .array(
+      z.object({
+        role: z.enum(["user", "system", "assistant"]),
+        content: z.string(),
+        timestamp: z.number().optional(),
+      })
+    )
+    .default([]),
+  startTime: z.number().optional(),
+  endTime: z.number().optional(),
+  duration: z.number().nonnegative().optional(),
+});
 
 export async function POST(req: NextRequest) {
+  let interviewId: string | undefined;
+
   try {
-    const interviewData = await req.json();
-
-    console.log("Received interview data:", {
-      userId: interviewData.userId,
-      userName: interviewData.userName,
-      messagesCount: interviewData.messages?.length,
-      config: interviewData.config,
-    });
-
-    // Validate required data
-    if (!interviewData.userId || !interviewData.config) {
+    const parsedRequest = interviewDataSchema.safeParse(await req.json());
+    if (!parsedRequest.success) {
       return NextResponse.json(
-        { error: "Missing required data" },
+        { error: "Invalid interview data", details: parsedRequest.error.flatten() },
         { status: 400 }
       );
     }
 
-    // Save interview to Firestore
+    const interviewData = parsedRequest.data;
+    const startTime = interviewData.startTime ?? Date.now();
+    const endTime = interviewData.endTime ?? Date.now();
     const interviewDoc = {
       userId: interviewData.userId,
       userName: interviewData.userName,
       config: interviewData.config,
-      messages: interviewData.messages || [],
-      startTime: new Date(interviewData.startTime || Date.now()),
-      endTime: new Date(interviewData.endTime || Date.now()),
-      duration: interviewData.duration || 0,
+      messages: interviewData.messages,
+      startTime: new Date(startTime),
+      endTime: new Date(endTime),
+      duration: interviewData.duration ?? endTime - startTime,
       createdAt: new Date(),
-      status: "completed",
+      status: "generating_report",
     };
 
     const interviewRef = await db.collection("interviews").add(interviewDoc);
-    console.log("Interview saved with ID:", interviewRef.id);
+    interviewId = interviewRef.id;
 
-    // Generate AI analysis report in background
     try {
       const report = await generateInterviewReport(interviewData);
-      await db.collection("interviews").doc(interviewRef.id).update({ report });
-      console.log("Report generated and saved");
+      await interviewRef.update({
+        report,
+        reportError: null,
+        reportGeneratedAt: new Date(),
+        status: "completed",
+      });
+
+      return NextResponse.json({
+        success: true,
+        interviewId,
+      });
     } catch (reportError) {
       console.error("Failed to generate report:", reportError);
-      // Continue anyway, report can be generated later
-    }
+      const details =
+        reportError instanceof Error ? reportError.message : "Unknown error";
 
-    return NextResponse.json({
-      success: true,
-      interviewId: interviewRef.id,
-    });
+      await interviewRef.update({
+        reportError: details,
+        status: "report_failed",
+      });
+
+      return NextResponse.json(
+        {
+          success: false,
+          interviewId,
+          error: "Interview saved, but report generation failed.",
+          details,
+        },
+        { status: 502 }
+      );
+    }
   } catch (error) {
     console.error("Failed to save interview:", error);
     return NextResponse.json(
       {
         error: "Failed to save interview",
         details: error instanceof Error ? error.message : "Unknown error",
+        interviewId,
       },
       { status: 500 }
     );
